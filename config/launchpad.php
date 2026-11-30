@@ -910,6 +910,9 @@ return [
             'position_gain' => (float) env('LAUNCHPAD_SOCIAL_MOMENTUM_GAIN', 3.0),        // average position improved by ≥ this …
             'position_within' => (float) env('LAUNCHPAD_SOCIAL_MOMENTUM_WITHIN', 20.0),   // … and now inside the top N
             'clicks_min' => (int) env('LAUNCHPAD_SOCIAL_MOMENTUM_CLICKS', 3),             // first clicks: ≥ this many after none
+            'floor_impressions' => (int) env('LAUNCHPAD_SOCIAL_MOMENTUM_FLOOR', 20),      // a position / first-clicks swing needs this many trailing impressions to count (one impression at #1 is not a climb)
+            'min_age_days' => (int) env('LAUNCHPAD_SOCIAL_MOMENTUM_MIN_AGE', 28),         // a post younger than this has nothing to move up from — skipped
+            'max_per_day' => (int) env('LAUNCHPAD_SOCIAL_MOMENTUM_MAX_PER_DAY', 3),       // suggestions per site per run, strongest trailing-impression movers first (0 = no cap)
         ],
         // Heavy rain → an automatic re-share drawn from the rain pool, one per rain event, never the same post twice.
         'weather' => [

@@ -768,7 +768,10 @@ a job share queues when the job publishes (`JobPublisher` → `ShareJobSocially`
 - **Board** (`SocialSuggestion`: open / approved / skipped / auto). Suggested by: a question refresh
   publishing (`SuggestPostShare`), upward movement in Search Console (`Rules\MomentumRule`: trailing 7d
   impressions ≥ 2× prior with ≥ 30, position gain ≥ 3 inside the top 20, or first clicks ≥ 3 — snapshot on
-  the card), or the operator's pick. One open suggestion per post; `reshare_cooldown_days` (60) after a
+  the card; a position / first-clicks swing needs `floor_impressions` (20) trailing impressions, a post inside
+  `min_age_days` (28) is skipped, a post with a live twin in the duplicate report is HELD never suggested, at
+  most `max_per_day` (3) per site per run strongest movers first, a news-lane post is marked "· news post, Oct 3"),
+  or the operator's pick. One open suggestion per post; `reshare_cooldown_days` (60) after a
   share / decision unless manual. Approve with the ticked platforms → `SocialSharer::sharePost` (GBP to the
   TICKED offices: the card lists every office with a GBP that takes shares as a tick, pre-ticked to the post's
   routing — all when it names no town — and GBP ticked with no office is refused; the pick is saved on the

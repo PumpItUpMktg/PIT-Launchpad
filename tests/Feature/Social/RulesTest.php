@@ -2,6 +2,7 @@
 
 use App\Enums\ContentKind;
 use App\Enums\ContentStatus;
+use App\Enums\DraftTrigger;
 use App\Enums\SocialNetwork;
 use App\Enums\SocialPostStatus;
 use App\Enums\SocialSuggestionStatus;
@@ -65,7 +66,7 @@ it('upward movement: impressions doubling, a position gain inside the top 20, or
     foreach ([1, 3, 5] as $d) {
         rulesGsc($site, '/doubling/', $d, 20, 0, 15.0);
         rulesGsc($site, '/climbing/', $d, 10, 0, 9.0);
-        rulesGsc($site, '/clicked/', $d, 5, 2, 30.0);
+        rulesGsc($site, '/clicked/', $d, 7, 2, 30.0);   // 21 trailing impressions — clears the floor
         rulesGsc($site, '/flat/', $d, 10, 1, 12.0);
     }
     foreach ([8, 10, 12] as $d) {
@@ -83,6 +84,7 @@ it('upward movement: impressions doubling, a position gain inside the top 20, or
         ->and($byTitle['Doubling']['snapshot']['rule'])->toBe('impressions')
         ->and($byTitle['Climbing']['reason'])->toBe('Position 14 → 9')
         ->and($byTitle['Clicked']['reason'])->toBe('First clicks: 6 this week')
+        ->and(collect($hits)->pluck('held')->filter()->all())->toBe([])
         ->and(SocialSuggestion::withoutGlobalScopes()->where('trigger', 'momentum')->count())->toBe(3)
         ->and(SocialSuggestion::withoutGlobalScopes()->where('content_id', $flat->id)->exists())->toBeFalse();
 
@@ -90,6 +92,80 @@ it('upward movement: impressions doubling, a position gain inside the top 20, or
     app(MomentumRule::class)->run($site, false);
     app(MomentumRule::class)->run($site);
     expect(SocialSuggestion::withoutGlobalScopes()->count())->toBe(3);
+});
+
+it('momentum ignores a one-impression position swing and a brand-new post, HOLDS both members of a live twin pair, and marks a news post', function () {
+    $site = rulesSite();
+    SocialChannel::withoutGlobalScopes()->create(['site_id' => $site->id, 'network' => SocialNetwork::Facebook, 'provider_channel_id' => 'fb']);
+    $tiny = rulesPost($site, 'tiny', 'Tiny');                 // position 25 → 2 on three impressions — noise
+    $fresh = rulesPost($site, 'fresh', 'Fresh');              // doubling, but published 5 days ago
+    $fresh->forceFill(['published_at' => now()->subDays(5)])->save();
+    $guide = rulesPost($site, 'sump-pump-guide', 'Sump Pump Guide');        // a live -2 twin family, both doubling
+    $guideTwin = rulesPost($site, 'sump-pump-guide-2', 'Sump Pump Guide');
+    $storm = rulesPost($site, 'storm', 'Storm Story');        // news lane, doubling
+    $storm->forceFill(['draft_trigger' => DraftTrigger::News, 'published_at' => now()->subDays(60)])->save();
+    foreach ([1, 3, 5] as $d) {
+        rulesGsc($site, '/tiny/', $d, 1, 0, 2.0);
+        rulesGsc($site, '/fresh/', $d, 20, 0, 15.0);
+        rulesGsc($site, '/sump-pump-guide/', $d, 20, 0, 15.0);
+        rulesGsc($site, '/sump-pump-guide-2/', $d, 30, 0, 15.0);
+        rulesGsc($site, '/storm/', $d, 20, 0, 15.0);
+    }
+    foreach ([8, 10, 12] as $d) {
+        rulesGsc($site, '/tiny/', $d, 1, 0, 25.0);
+        rulesGsc($site, '/fresh/', $d, 8, 0, 15.0);
+        rulesGsc($site, '/sump-pump-guide/', $d, 8, 0, 15.0);
+        rulesGsc($site, '/sump-pump-guide-2/', $d, 8, 0, 15.0);
+        rulesGsc($site, '/storm/', $d, 8, 0, 15.0);
+    }
+
+    $hits = collect(app(MomentumRule::class)->run($site))->keyBy('content_id');
+
+    expect($hits->has($tiny->id))->toBeFalse()                                  // under the impressions floor
+        ->and($hits->has($fresh->id))->toBeFalse()                             // inside min_age_days
+        ->and($hits[$guide->id]['held'])->toBe('live twin: /sump-pump-guide-2')
+        ->and($hits[$guideTwin->id]['held'])->toBe('live twin: /sump-pump-guide')
+        ->and($hits[$guide->id]['suggested'])->toBeFalse()
+        ->and($hits[$guideTwin->id]['suggested'])->toBeFalse()
+        ->and($hits[$storm->id]['reason'])->toBe('Impressions 24 → 60 this week · news post, '.now()->subDays(60)->format('M j'))
+        ->and($hits[$storm->id]['snapshot']['lane'])->toBe('news')
+        ->and($hits[$storm->id]['suggested'])->toBeTrue()
+        ->and(SocialSuggestion::withoutGlobalScopes()->where('trigger', 'momentum')->pluck('content_id')->all())->toBe([$storm->id]);
+});
+
+it('momentum caps suggestions per run — the strongest trailing-impression movers first, the rest held', function () {
+    config()->set('launchpad.social.momentum.max_per_day', 2);
+    $site = rulesSite();
+    SocialChannel::withoutGlobalScopes()->create(['site_id' => $site->id, 'network' => SocialNetwork::Facebook, 'provider_channel_id' => 'fb']);
+    $big = rulesPost($site, 'big', 'Big');
+    $mid = rulesPost($site, 'mid', 'Mid');
+    $small = rulesPost($site, 'small', 'Small');
+    foreach ([1, 3, 5] as $d) {
+        rulesGsc($site, '/big/', $d, 30, 0, 15.0);
+        rulesGsc($site, '/mid/', $d, 20, 0, 15.0);
+        rulesGsc($site, '/small/', $d, 15, 0, 15.0);
+    }
+    foreach ([8, 10, 12] as $d) {
+        rulesGsc($site, '/big/', $d, 8, 0, 15.0);
+        rulesGsc($site, '/mid/', $d, 8, 0, 15.0);
+        rulesGsc($site, '/small/', $d, 5, 0, 15.0);
+    }
+
+    // Report mode ranks the same way and writes nothing.
+    $report = collect(app(MomentumRule::class)->run($site, false));
+    expect($report->pluck('title')->all())->toBe(['Big', 'Mid', 'Small'])
+        ->and($report->firstWhere('title', 'Small')['held'])->toBe('over the daily cap (2)')
+        ->and(SocialSuggestion::withoutGlobalScopes()->count())->toBe(0);
+
+    $hits = collect(app(MomentumRule::class)->run($site))->keyBy('title');
+    expect($hits['Big']['suggested'])->toBeTrue()
+        ->and($hits['Mid']['suggested'])->toBeTrue()
+        ->and($hits['Small']['suggested'])->toBeFalse()
+        ->and($hits['Small']['held'])->toBe('over the daily cap (2)')
+        ->and(SocialSuggestion::withoutGlobalScopes()->where('trigger', 'momentum')->count())->toBe(2)
+        ->and(SocialSuggestion::withoutGlobalScopes()->where('content_id', $small->id)->exists())->toBeFalse()
+        ->and(SocialSuggestion::withoutGlobalScopes()->where('content_id', $big->id)->exists())->toBeTrue()
+        ->and(SocialSuggestion::withoutGlobalScopes()->where('content_id', $mid->id)->exists())->toBeTrue();
 });
 
 it('the rain pool holds the storm-vocabulary posts (pins honoured) and the draw never repeats a post shared to the same channel inside the cooldown', function () {
