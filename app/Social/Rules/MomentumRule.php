@@ -4,10 +4,12 @@ namespace App\Social\Rules;
 
 use App\Enums\ContentKind;
 use App\Enums\ContentStatus;
+use App\Enums\DraftTrigger;
 use App\Enums\SocialTrigger;
 use App\Models\Content;
 use App\Models\Scopes\SiteScope;
 use App\Models\Site;
+use App\Operator\Coverage\DuplicatePostMetrics;
 use App\Social\SuggestionBoard;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
@@ -18,12 +20,26 @@ use Illuminate\Support\Facades\DB;
  * by `position_gain` or more and now inside `position_within`; or first clicks — `clicks_min` in the
  * window after none before. The suggestion carries the numbers, so the card reads "impressions 14 → 41,
  * position 18 → 9". Search Console lags about two days; the windows end at the latest synced day.
+ *
+ * What does NOT read as momentum (a core update's reshuffle + a bulk publish fired 23 cards in two days):
+ *   - a position or first-clicks swing on fewer than `floor_impressions` trailing impressions — one impression
+ *     at position 1 is not a climb (the impressions signal has its own `impressions_min`);
+ *   - a post published inside `min_age_days` — a new URL always "moves up" from nothing;
+ *   - a post with a LIVE twin (any member of a {@see DuplicatePostMetrics} group) — HELD on the report, never
+ *     suggested, so neither member of a family is amplified until the pair is merged;
+ *   - anything past `max_per_day` suggestions per site per run — the strongest trailing-impression movers go
+ *     first, the rest are held as "over the daily cap".
+ * A news-lane post (`draft_trigger` news) is marked in the reason ("· news post, Oct 3") so a dated story is
+ * not approved as evergreen by accident.
  */
 final class MomentumRule
 {
-    public function __construct(private readonly SuggestionBoard $board) {}
+    public function __construct(private readonly SuggestionBoard $board, private readonly DuplicatePostMetrics $duplicates) {}
 
-    /** @return list<array{content_id: string, title: string, reason: string, snapshot: array<string, mixed>, suggested: bool}> */
+    /**
+     * @return list<array{content_id: string, title: string, reason: string, snapshot: array<string, mixed>, suggested: bool, held: ?string}>
+     *                                                                                                                                        `held` names why a mover was NOT suggested (a live twin, over the cap); null when it was, or could be.
+     */
     public function run(Site $site, bool $execute = true): array
     {
         $domain = rtrim((string) $site->domain_url, '/');
@@ -39,12 +55,20 @@ final class MomentumRule
         $recentFrom = $end->copy()->subDays(6);
         $priorFrom = $end->copy()->subDays(13);
         $priorTo = $end->copy()->subDays(7);
+        $minAge = max(0, (int) ($cfg['min_age_days'] ?? 28));
+        $cap = max(0, (int) ($cfg['max_per_day'] ?? 3));
+        $twins = $this->twins($site);
 
         $posts = Content::withoutGlobalScope(SiteScope::class)
             ->where('site_id', $site->id)->where('kind', ContentKind::Post->value)->where('status', ContentStatus::Published->value)
             ->whereNotNull('slug')->with('site')->get();
-        $out = [];
+        /** @var list<array{post: Content, content_id: string, title: string, reason: string, snapshot: array<string, mixed>, suggested: bool, held: ?string}> $hits */
+        $hits = [];
         foreach ($posts as $post) {
+            // A post younger than the comparison has nothing to move up FROM — its first weeks always read as a climb.
+            if ($post->published_at !== null && $post->published_at->gt(Carbon::now()->subDays($minAge))) {
+                continue;
+            }
             $path = '/'.trim((string) $post->slug, '/').'/';
             $recent = $this->window($site, $domain, $path, $recentFrom, $end);
             $prior = $this->window($site, $domain, $path, $priorFrom, $priorTo);
@@ -52,19 +76,73 @@ final class MomentumRule
             if ($fired === null) {
                 continue;
             }
+            $news = $post->draft_trigger === DraftTrigger::News;
             $snapshot = [
                 'impressions' => [$prior['impressions'], $recent['impressions']],
                 'clicks' => [$prior['clicks'], $recent['clicks']],
                 'position' => [$prior['position'], $recent['position']],
                 'window' => [$recentFrom->toDateString(), $end->toDateString()],
                 'rule' => $fired,
+                'lane' => $news ? 'news' : 'evergreen',
             ];
-            $reason = $this->reason($fired, $recent, $prior);
-            $suggested = false;
-            if ($execute) {
-                $suggested = $this->board->suggest($post, SocialTrigger::Momentum, $reason, $snapshot) !== null;
+            $reason = $this->reason($fired, $recent, $prior)
+                .($news ? ' · news post, '.($post->published_at?->format('M j') ?? 'undated') : '');
+            $twin = $twins[(string) $post->id] ?? null;
+            $hits[] = [
+                'post' => $post, 'content_id' => (string) $post->id, 'title' => (string) $post->title, 'reason' => $reason,
+                'snapshot' => $snapshot, 'suggested' => false, 'held' => $twin !== null ? 'live twin: /'.$twin : null,
+            ];
+        }
+
+        // The strongest trailing-impression movers first; the cap counts suggestions actually written.
+        usort($hits, fn (array $a, array $b): int => [$b['snapshot']['impressions'][1], $a['title']] <=> [$a['snapshot']['impressions'][1], $b['title']]);
+        $taken = 0;
+        foreach ($hits as $i => $hit) {
+            if ($hit['held'] !== null) {
+                continue;
             }
-            $out[] = ['content_id' => (string) $post->id, 'title' => (string) $post->title, 'reason' => $reason, 'snapshot' => $snapshot, 'suggested' => $suggested];
+            if ($cap > 0 && $taken >= $cap) {
+                $hits[$i]['held'] = sprintf('over the daily cap (%d)', $cap);
+
+                continue;
+            }
+            if (! $execute) {
+                $taken++;
+
+                continue;
+            }
+            $ok = $this->board->suggest($hit['post'], SocialTrigger::Momentum, $hit['reason'], $hit['snapshot']) !== null;
+            $hits[$i]['suggested'] = $ok;
+            if ($ok) {
+                $taken++;
+            }
+        }
+
+        return array_map(fn (array $h): array => [
+            'content_id' => $h['content_id'], 'title' => $h['title'], 'reason' => $h['reason'],
+            'snapshot' => $h['snapshot'], 'suggested' => $h['suggested'], 'held' => $h['held'],
+        ], $hits);
+    }
+
+    /**
+     * Every post that sits in a live duplicate group ({@see DuplicatePostMetrics::report()} — -N slug families
+     * and title / shared-query near-groups) → the slug of one of its twins. Neither member is amplified.
+     *
+     * @return array<string, string>
+     */
+    private function twins(Site $site): array
+    {
+        $out = [];
+        foreach ($this->duplicates->report($site) as $group) {
+            foreach ($group['members'] as $m) {
+                foreach ($group['members'] as $other) {
+                    if ($other['content_id'] !== $m['content_id']) {
+                        $out[$m['content_id']] = $other['slug'];
+
+                        break;
+                    }
+                }
+            }
         }
 
         return $out;
@@ -100,6 +178,10 @@ final class MomentumRule
         $min = (int) ($cfg['impressions_min'] ?? 30);
         if ($recent['impressions'] >= $min && $recent['impressions'] >= $ratio * max(1, $prior['impressions'])) {
             return 'impressions';
+        }
+        // A position or first-clicks swing on a handful of impressions is noise, not movement.
+        if ($recent['impressions'] < (int) ($cfg['floor_impressions'] ?? 20)) {
+            return null;
         }
         $gain = (float) ($cfg['position_gain'] ?? 3.0);
         $within = (float) ($cfg['position_within'] ?? 20.0);

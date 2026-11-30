@@ -45,7 +45,7 @@ class SocialRulesCommand extends Command
             $hits = $momentum->run($site, $execute);
             $this->line(sprintf('  Upward movement: %d post(s)%s', count($hits), $execute ? sprintf(', %d suggested', count(array_filter($hits, fn (array $h): bool => $h['suggested']))) : ''));
             foreach ($hits as $h) {
-                $this->line(sprintf('    · %s — %s', $h['title'], $h['reason']));
+                $this->line(sprintf('    · %s — %s%s', $h['title'], $h['reason'], $h['held'] !== null ? ' <fg=yellow>(held: '.$h['held'].')</>' : ''));
             }
             $rain = $weather->run($site, $execute);
             $this->line(sprintf('  Rain: %.1f in. (24h) / %.1f in. (48h) on %s — %s', $rain['inches_1d'], $rain['inches_2d'], $rain['date'] ?? '—', $rain['fired'] ? 'FIRED' : 'below threshold'));
