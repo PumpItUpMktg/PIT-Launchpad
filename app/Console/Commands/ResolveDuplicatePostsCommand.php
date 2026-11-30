@@ -21,6 +21,12 @@ use Illuminate\Console\Command;
  * to WordPress → VERIFY the from_url answers a 3xx → only then remove the post. A loser whose redirect can't
  * be confirmed serving is left live and reported (never a removal before a confirmed 301). All tenants, or
  * --site; --days sets the GSC window (default 28).
+ *
+ * --pair=<from-slug>:<to-slug> (repeatable; `>` works too, a full URL is tolerated) resolves ONLY the named
+ * pairs — the first slug 301s to the second, whatever the impressions say — and skips detection entirely
+ * (nothing else is touched, --include-near / --keep do not apply). Pairs name one tenant's posts, so --site
+ * is required. A pair the data can't honour (a slug that is not a live post, from = to, a keeper that is
+ * itself redirected by another pair) is reported and skipped. See {@see DuplicatePostResolver::planPairs()}.
  */
 class ResolveDuplicatePostsCommand extends Command
 {
@@ -29,6 +35,7 @@ class ResolveDuplicatePostsCommand extends Command
         {--days=28 : GSC window in days}
         {--keep=* : Pin a keeper by content id (per group; repeatable) — settles an ambiguous group}
         {--include-near : Also resolve near-duplicates (different slugs grouped by title / shared queries); without it they are reported only}
+        {--pair=* : Resolve ONLY these pairs, from-slug:to-slug (or from>to; repeatable) — detection is skipped; requires --site}
         {--execute : Apply (default: report-only — writes nothing)}';
 
     protected $description = 'Resolve live duplicate blog posts: 301 the redundant one → the earner, verify serving, then remove it (report-only by default; --execute to apply).';
@@ -54,16 +61,36 @@ class ResolveDuplicatePostsCommand extends Command
         $execute = (bool) $this->option('execute');
         $includeNear = (bool) $this->option('include-near');
 
+        /** @var list<array{0: string, 1: string}> $pairs */
+        $pairs = [];
+        foreach ((array) $this->option('pair') as $raw) {
+            $parsed = self::parsePair((string) $raw);
+            if ($parsed === null) {
+                $this->error("--pair={$raw} is not <from-slug>:<to-slug> (or from>to).");
+
+                return self::FAILURE;
+            }
+            $pairs[] = $parsed;
+        }
+        if ($pairs !== [] && $opt === '') {
+            $this->error('--pair names one tenant\'s posts — pass --site as well.');
+
+            return self::FAILURE;
+        }
+
         $this->info($execute
             ? 'EXECUTE · resolving live duplicate blog posts (write redirect → push → verify → remove).'
             : 'Read-only · live duplicate blog-post resolution PLAN. Nothing is changed (pass --execute to apply).');
+        if ($pairs !== []) {
+            $this->line('Resolving ONLY the '.count($pairs).' named pair(s) — detection skipped; the first slug 301s to the second.');
+        }
 
         $seenKeep = [];   // which --keep ids actually matched a member (to warn on typos)
         $purge = [];      // full URLs actually removed — the operator must purge these at the CDN
         $grandRedirects = 0;
         $grandBlocked = 0;
         foreach ($sites as $site) {
-            $plan = $resolver->plan($site, $days, $keep, $includeNear);
+            $plan = $pairs !== [] ? $resolver->planPairs($site, $pairs, $days) : $resolver->plan($site, $days, $keep, $includeNear);
             if ($plan === []) {
                 continue;
             }
@@ -80,7 +107,8 @@ class ResolveDuplicatePostsCommand extends Command
                 if (! $g['resolvable']) {
                     $grandBlocked++;
                     $near = $g['kind'] !== 'slug' ? ' <fg=magenta>'.implode(' · ', $g['signals']).'</>' : '';
-                    $this->line("  · <fg=yellow>BLOCKED</> ({$g['reason']}) <comment>{$g['title']}</comment>{$near} — decide by hand, then pass --keep=<id>:");
+                    $hint = $pairs !== [] ? 'fix the pair and re-run' : 'decide by hand, then pass --keep=<id>';
+                    $this->line("  · <fg=yellow>BLOCKED</> ({$g['reason']}) <comment>{$g['title']}</comment>{$near} — {$hint}:");
                     foreach ($g['members'] as $m) {
                         $pos = $m['position'] !== null ? (string) $m['position'] : '—';
                         $this->line("      {$m['content_id']}  {$m['slug']}  · impr {$m['impressions']} · pos {$pos}");
@@ -90,7 +118,11 @@ class ResolveDuplicatePostsCommand extends Command
                 }
 
                 $keeper = $g['keeper'];
-                $tag = $g['reason'] === 'operator-override' ? '<fg=cyan>[--keep]</>' : "[{$g['reason']}]";
+                $tag = match ($g['reason']) {
+                    'operator-override' => '<fg=cyan>[--keep]</>',
+                    'operator-pair' => '<fg=cyan>[--pair]</>',
+                    default => "[{$g['reason']}]",
+                };
                 $near = $g['kind'] !== 'slug' ? ' <fg=magenta>near-duplicate · '.implode(' · ', $g['signals']).'</>' : '';
                 $this->line("  · <comment>{$g['title']}</comment> — keep {$tag} <info>{$keeper['path']}</info> (impr {$keeper['impressions']}):{$near}");
                 foreach ($g['losers'] as $loser) {
@@ -101,7 +133,8 @@ class ResolveDuplicatePostsCommand extends Command
 
             if ($execute) {
                 $base = rtrim((string) $site->domain_url, '/');
-                foreach ($resolver->apply($site, $days, $keep, $includeNear) as $r) {
+                $applied = $pairs !== [] ? $resolver->applyPairs($site, $pairs, $days) : $resolver->apply($site, $days, $keep, $includeNear);
+                foreach ($applied as $r) {
                     $icon = $r['removed'] ? '<fg=green>✓</>' : '<fg=red>✗</>';
                     $this->line("      {$icon} {$r['from']} → {$r['to']} — {$r['note']}");
                     if ($r['removed'] && $base !== '') {
@@ -125,7 +158,9 @@ class ResolveDuplicatePostsCommand extends Command
             return self::SUCCESS;
         }
         if ($grandBlocked > 0) {
-            $this->warn("{$grandBlocked} group(s) left for a human (near-duplicate without --include-near, ambiguous earner, or no clean keeper) — pin one with --keep=<content id>.");
+            $this->warn($pairs !== []
+                ? "{$grandBlocked} pair(s) could not be honoured (see the reason on each) — nothing was done for them."
+                : "{$grandBlocked} group(s) left for a human (near-duplicate without --include-near, ambiguous earner, or no clean keeper) — pin one with --keep=<content id>.");
         }
 
         if (! $execute) {
@@ -147,10 +182,30 @@ class ResolveDuplicatePostsCommand extends Command
         // Write-verification: re-read and confirm no resolvable group remains unresolved.
         $remaining = 0;
         foreach ($sites as $site) {
-            $remaining += count(array_filter($resolver->plan($site->fresh() ?? $site, $days, $keep), fn (array $r): bool => $r['resolvable']));
+            $fresh = $site->fresh() ?? $site;
+            $replan = $pairs !== [] ? $resolver->planPairs($fresh, $pairs, $days) : $resolver->plan($fresh, $days, $keep);
+            $remaining += count(array_filter($replan, fn (array $r): bool => $r['resolvable']));
         }
         $this->info("Applied. Remaining resolvable duplicate-post group(s) after re-read: {$remaining}.");
 
         return self::SUCCESS;
+    }
+
+    /**
+     * `from-slug:to-slug` or `from>to`; a full URL (scheme + host) and leading / trailing slashes are tolerated.
+     *
+     * @return ?array{0: string, 1: string}
+     */
+    public static function parsePair(string $raw): ?array
+    {
+        $clean = (string) preg_replace('#https?://[^/\s]+#i', '', trim($raw));
+        $parts = preg_split('/\s*[>:]\s*/', $clean, 2);
+        if ($parts === false || count($parts) !== 2) {
+            return null;
+        }
+        $from = trim($parts[0], " \t/");
+        $to = trim($parts[1], " \t/");
+
+        return ($from === '' || $to === '') ? null : [$from, $to];
     }
 }

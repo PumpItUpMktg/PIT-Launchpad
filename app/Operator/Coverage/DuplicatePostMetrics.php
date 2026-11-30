@@ -106,39 +106,13 @@ final class DuplicatePostMetrics
 
         $out = [];
         foreach ($groups as ['key' => $base, 'kind' => $kind, 'signals' => $signals, 'group' => $group, 'oversized' => $oversized]) {
-            // Age keeper = earliest published (fall back to created_at when a row has no publish stamp).
-            $ageKeeper = $group->sortBy(fn (Content $c) => $c->published_at ?? $c->created_at)->first();
-
-            $members = [];
-            foreach ($group as $post) {
-                $url = PublicUrl::forContent($domain, $post);
-                $metrics = $url !== null ? ($gsc[$this->normalizePath((string) parse_url($url, PHP_URL_PATH))] ?? null) : null;
-
-                $members[] = [
-                    'content_id' => (string) $post->id,
-                    'title' => (string) $post->title,
-                    'slug' => (string) $post->slug,
-                    'url' => $url,
-                    'numbered' => (string) $post->slug !== $this->baseSlug((string) $post->slug),
-                    'impressions' => (int) ($metrics['impr'] ?? 0),
-                    'clicks' => (int) ($metrics['clicks'] ?? 0),
-                    'position' => ($metrics !== null && $metrics['impr_pos'] > 0) ? round($metrics['posw'] / $metrics['impr_pos'], 1) : null,
-                    'index' => $this->indexVerdict((string) $post->id),
-                    'published_at' => $post->published_at?->toDateString(),
-                    'age_keeper' => (string) $post->id === (string) $ageKeeper->id,
-                    'top_impressions' => false,
-                ];
-            }
-
-            // Flag the earner (most impressions) — the page whose authority a 301 must preserve.
-            $maxImpr = max(array_map(fn (array $m): int => $m['impressions'], $members));
+            $ageKeeper = $this->ageKeeper($group);
+            $members = $this->members($group, $domain, $gsc);
             $earnerId = null;
-            if ($maxImpr > 0) {
-                foreach ($members as $i => $m) {
-                    if ($m['impressions'] === $maxImpr) {
-                        $members[$i]['top_impressions'] = true;
-                        $earnerId ??= $m['content_id'];
-                    }
+            foreach ($members as $m) {
+                if ($m['top_impressions']) {
+                    $earnerId = $m['content_id'];
+                    break;
                 }
             }
 
@@ -148,15 +122,91 @@ final class DuplicatePostMetrics
                 'kind' => $kind,
                 'signals' => $signals,
                 'oversized' => $oversized,
-                'age_keeper_id' => (string) $ageKeeper->id,
+                'age_keeper_id' => (string) $ageKeeper?->id,
                 'earner_id' => $earnerId,
                 // The age rule picks wrong when a clear earner exists and it is NOT the age-keeper.
-                'age_conflict' => $earnerId !== null && $earnerId !== (string) $ageKeeper->id,
+                'age_conflict' => $earnerId !== null && $earnerId !== (string) $ageKeeper?->id,
                 'members' => $members,
             ];
         }
 
         return $out;
+    }
+
+    /**
+     * The member rows for an operator-NAMED set of posts — the same shape {@see report()} builds for a detected
+     * group (impressions / position from the same GSC window, the same index verdict), so a pair the operator
+     * names ({@see DuplicatePostResolver::planPairs()}) is read exactly like a pair the metrics found.
+     *
+     * @param  Collection<int, Content>  $posts
+     * @return list<array{content_id:string, title:string, slug:string, url:?string, numbered:bool,
+     *     impressions:int, clicks:int, position:?float, index:string, published_at:?string,
+     *     age_keeper:bool, top_impressions:bool}>
+     */
+    public function membersFor(Site $site, Collection $posts, int $days = self::WINDOW_DAYS): array
+    {
+        if ($posts->isEmpty()) {
+            return [];
+        }
+
+        return $this->members($posts, $site->domain_url, $this->gscByPath($site, max(1, $days)));
+    }
+
+    /**
+     * One member row per post of a group; the earner(s) — most impressions, above zero — flagged `top_impressions`.
+     *
+     * @param  Collection<int, Content>  $group
+     * @param  array<string, array{impr:int, clicks:int, impr_pos:int, posw:float}>  $gsc
+     * @return list<array{content_id:string, title:string, slug:string, url:?string, numbered:bool,
+     *     impressions:int, clicks:int, position:?float, index:string, published_at:?string,
+     *     age_keeper:bool, top_impressions:bool}>
+     */
+    private function members(Collection $group, ?string $domain, array $gsc): array
+    {
+        $ageKeeper = $this->ageKeeper($group);
+
+        $members = [];
+        foreach ($group as $post) {
+            $url = PublicUrl::forContent($domain, $post);
+            $metrics = $url !== null ? ($gsc[$this->normalizePath((string) parse_url($url, PHP_URL_PATH))] ?? null) : null;
+
+            $members[] = [
+                'content_id' => (string) $post->id,
+                'title' => (string) $post->title,
+                'slug' => (string) $post->slug,
+                'url' => $url,
+                'numbered' => (string) $post->slug !== $this->baseSlug((string) $post->slug),
+                'impressions' => (int) ($metrics['impr'] ?? 0),
+                'clicks' => (int) ($metrics['clicks'] ?? 0),
+                'position' => ($metrics !== null && $metrics['impr_pos'] > 0) ? round($metrics['posw'] / $metrics['impr_pos'], 1) : null,
+                'index' => $this->indexVerdict((string) $post->id),
+                'published_at' => $post->published_at?->toDateString(),
+                'age_keeper' => $ageKeeper !== null && (string) $post->id === (string) $ageKeeper->id,
+                'top_impressions' => false,
+            ];
+        }
+
+        // Flag the earner (most impressions) — the page whose authority a 301 must preserve.
+        $maxImpr = max(array_map(fn (array $m): int => $m['impressions'], $members));
+        if ($maxImpr > 0) {
+            foreach ($members as $i => $m) {
+                if ($m['impressions'] === $maxImpr) {
+                    $members[$i]['top_impressions'] = true;
+                }
+            }
+        }
+
+        return $members;
+    }
+
+    /**
+     * Age keeper = earliest published (fall back to created_at when a row has no publish stamp).
+     *
+     * @param  Collection<int, Content>  $group
+     */
+    private function ageKeeper(Collection $group): ?Content
+    {
+        return $group->sortBy(fn (Content $c) => $c->published_at ?? $c->created_at)->first();
     }
 
     /**

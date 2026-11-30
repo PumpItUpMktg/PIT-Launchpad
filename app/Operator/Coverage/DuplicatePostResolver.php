@@ -3,6 +3,8 @@
 namespace App\Operator\Coverage;
 
 use App\Console\Commands\ResolveDuplicatePostsCommand;
+use App\Enums\ContentKind;
+use App\Enums\ContentStatus;
 use App\Enums\RedirectSource;
 use App\Models\Content;
 use App\Models\Redirect;
@@ -149,8 +151,125 @@ final class DuplicatePostResolver
      */
     public function apply(Site $site, int $days = 28, array $keep = [], bool $includeNear = false): array
     {
+        return $this->applyPlan($site, $this->plan($site, $days, $keep, $includeNear));
+    }
+
+    /**
+     * Plan an operator-NAMED set of pairs — `[from slug, to slug]`, the first 301s to the second — WITHOUT
+     * detection: nothing the metrics would group is touched unless it is named here, and a named pair resolves
+     * whatever the impressions say (the operator has already chosen the keeper, reason `operator-pair`). A
+     * pair the data can't honour is reported, never guessed:
+     *   - a slug that is not a LIVE post of this site (`from` or `to` unknown, unpublished, or a page);
+     *   - `from` and `to` naming the same slug;
+     *   - a keeper that is itself the loser of another pair in the same run (a chain: A→B→C is two hops,
+     *     and removing B would strand A's redirect — name A→C instead).
+     *
+     * @param  list<array{0: string, 1: string}>  $pairs  [from slug, to slug]; a full URL or a leading slash is tolerated
+     * @return list<array{
+     *   title: string, key: string, kind: string, signals: list<string>, resolvable: bool, reason: string,
+     *   keeper: ?array{content_id:string, slug:string, path:string, url:?string, impressions:int},
+     *   losers: list<array{content_id:string, slug:string, from:string, to:string, url:?string, impressions:int}>,
+     *   members: list<array{content_id:string, slug:string, impressions:int, position:?float, numbered:bool}>
+     * }>
+     */
+    public function planPairs(Site $site, array $pairs, int $days = 28): array
+    {
+        $slugs = [];
+        foreach ($pairs as [$from, $to]) {
+            $slugs[] = $this->normalizeSlug($from);
+            $slugs[] = $this->normalizeSlug($to);
+        }
+        $posts = Content::withoutGlobalScope(SiteScope::class)
+            ->where('site_id', $site->id)
+            ->where('kind', ContentKind::Post->value)
+            ->where('status', ContentStatus::Published->value)
+            ->whereIn('slug', array_values(array_unique($slugs)))
+            ->get(['id', 'site_id', 'title', 'slug', 'published_at', 'created_at']);
+        $bySlug = $posts->keyBy(fn (Content $c): string => $this->normalizeSlug((string) $c->slug));
+
+        /** @var array<string, array{content_id:string, title:string, slug:string, url:?string, numbered:bool, impressions:int, clicks:int, position:?float, index:string, published_at:?string, age_keeper:bool, top_impressions:bool}> $memberById */
+        $memberById = [];
+        foreach ($this->metrics->membersFor($site, $posts, $days) as $m) {
+            $memberById[$m['content_id']] = $m;
+        }
+        $fromSlugs = array_map(fn (array $pair): string => $this->normalizeSlug($pair[0]), $pairs);
+
+        $rows = [];
+        foreach ($pairs as [$fromRaw, $toRaw]) {
+            $from = $this->normalizeSlug($fromRaw);
+            $to = $this->normalizeSlug($toRaw);
+            /** @var ?Content $fromPost */
+            $fromPost = $bySlug->get($from);
+            /** @var ?Content $toPost */
+            $toPost = $bySlug->get($to);
+
+            $reason = match (true) {
+                $from === $to => 'from and to name the same slug',
+                $fromPost === null => "no live post at /{$from} (nothing to redirect)",
+                $toPost === null => "no live post at /{$to} (the keeper must be live)",
+                in_array($to, $fromSlugs, true) => "keeper /{$to} is itself redirected by another pair — a chain; point this pair at the final keeper",
+                default => '',
+            };
+
+            $memberView = [];
+            foreach ([$fromPost, $toPost] as $post) {
+                if ($post !== null && isset($memberById[(string) $post->id])) {
+                    $m = $memberById[(string) $post->id];
+                    $memberView[] = [
+                        'content_id' => $m['content_id'], 'slug' => $m['slug'],
+                        'impressions' => $m['impressions'], 'position' => $m['position'], 'numbered' => $m['numbered'],
+                    ];
+                }
+            }
+            $title = $fromPost !== null ? (string) $fromPost->title : ($toPost !== null ? (string) $toPost->title : $from);
+            $base = ['title' => $title, 'key' => "{$from}>{$to}", 'kind' => 'pair', 'signals' => ['operator pair'], 'members' => $memberView];
+
+            if ($reason !== '' || $fromPost === null || $toPost === null || ! isset($memberById[(string) $fromPost->id], $memberById[(string) $toPost->id])) {
+                $rows[] = $base + ['resolvable' => false, 'reason' => $reason !== '' ? $reason : 'pair could not be read', 'keeper' => null, 'losers' => []];
+
+                continue;
+            }
+
+            $keeper = $memberById[(string) $toPost->id];
+            $loser = $memberById[(string) $fromPost->id];
+            $toPath = $this->normalizePath($keeper['slug']);
+            $rows[] = $base + [
+                'resolvable' => true, 'reason' => 'operator-pair',
+                'keeper' => [
+                    'content_id' => $keeper['content_id'], 'slug' => $keeper['slug'],
+                    'path' => $toPath, 'url' => $keeper['url'], 'impressions' => $keeper['impressions'],
+                ],
+                'losers' => [[
+                    'content_id' => $loser['content_id'], 'slug' => $loser['slug'],
+                    'from' => $this->normalizePath($loser['slug']), 'to' => $toPath,
+                    'url' => $loser['url'], 'impressions' => $loser['impressions'],
+                ]],
+            ];
+        }
+
+        return $rows;
+    }
+
+    /**
+     * Apply an operator-named pair plan ({@see planPairs()}) — the same write → push → verify → remove order
+     * as {@see apply()}; a pair that could not be planned is skipped, never guessed.
+     *
+     * @param  list<array{0: string, 1: string}>  $pairs
+     * @return list<array{title:string, from:string, to:string, redirected:bool, verified:bool, removed:bool, note:string}>
+     */
+    public function applyPairs(Site $site, array $pairs, int $days = 28): array
+    {
+        return $this->applyPlan($site, $this->planPairs($site, $pairs, $days));
+    }
+
+    /**
+     * @param  list<array<string, mixed>>  $plan  rows from {@see plan()} or {@see planPairs()}
+     * @return list<array{title:string, from:string, to:string, redirected:bool, verified:bool, removed:bool, note:string}>
+     */
+    private function applyPlan(Site $site, array $plan): array
+    {
         $out = [];
-        foreach ($this->plan($site, $days, $keep, $includeNear) as $group) {
+        foreach ($plan as $group) {
             if (! $group['resolvable']) {
                 continue;
             }
@@ -204,6 +323,14 @@ final class DuplicatePostResolver
     private function verifyServing(Site $site, string $fromPath, string $toPath): bool
     {
         return app(ServingCheck::class)->confirms($site, $fromPath, $toPath);
+    }
+
+    /** A slug as the operator typed it — a full URL or a leading / trailing slash tolerated — to the stored form. */
+    private function normalizeSlug(string $slug): string
+    {
+        $path = (string) preg_replace('#^\s*https?://[^/\s]+#i', '', $slug);
+
+        return mb_strtolower(trim($path, " \t/"));
     }
 
     /** Canonical path key: leading slash, no trailing slash, lowercased. */

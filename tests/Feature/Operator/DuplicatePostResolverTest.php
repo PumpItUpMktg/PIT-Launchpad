@@ -1,5 +1,6 @@
 <?php
 
+use App\Console\Commands\ResolveDuplicatePostsCommand;
 use App\Enums\ContentKind;
 use App\Enums\ContentStatus;
 use App\Integrations\Wordpress\WordpressClient;
@@ -228,4 +229,100 @@ it('an oversized near group is blocked even with --include-near', function () {
 
     $plan = app(DuplicatePostResolver::class)->plan($site, 28, [], includeNear: true);
     expect($plan)->toHaveCount(1)->and($plan[0]['resolvable'])->toBeFalse()->and($plan[0]['reason'])->toContain('oversized');
+});
+
+it('--pair plans ONLY the named pairs: keeper = the second slug whatever the impressions say, detection skipped', function () {
+    $site = Site::factory()->create(['domain_url' => 'https://spg.example']);
+    // The new copy EARNS more right now (fresh crawl), the operator still names the elder as keeper.
+    $copy = rPost($site, 'Car Wash Oil Water Separator', 'car-wash-oil-water-separator-what-every-owner-should-know', 500);
+    $elder = rPost($site, 'Car Wash Oil Water Separator', 'car-wash-oil-water-separator-a-complete-owners-guide', 501, '2026-03-01');
+    rGsc($site, 'https://spg.example/car-wash-oil-water-separator-what-every-owner-should-know/', 300, 9.0);
+    rGsc($site, 'https://spg.example/car-wash-oil-water-separator-a-complete-owners-guide/', 20, 11.0);
+    // An unrelated -2 family detection WOULD group — it must not appear in a pair run.
+    rPost($site, 'Sump Pump Oil', 'sump-pump-oil', 600);
+    rPost($site, 'Sump Pump Oil', 'sump-pump-oil-2', 601);
+
+    $plan = app(DuplicatePostResolver::class)->planPairs($site, [
+        ['https://spg.example/car-wash-oil-water-separator-what-every-owner-should-know/', '/car-wash-oil-water-separator-a-complete-owners-guide'],
+    ], 28);
+
+    expect($plan)->toHaveCount(1)
+        ->and($plan[0]['kind'])->toBe('pair')
+        ->and($plan[0]['resolvable'])->toBeTrue()
+        ->and($plan[0]['reason'])->toBe('operator-pair')
+        ->and($plan[0]['keeper']['content_id'])->toBe($elder->id)
+        ->and($plan[0]['keeper']['impressions'])->toBe(20)
+        ->and($plan[0]['losers'])->toHaveCount(1)
+        ->and($plan[0]['losers'][0]['content_id'])->toBe($copy->id)
+        ->and($plan[0]['losers'][0]['from'])->toBe('/car-wash-oil-water-separator-what-every-owner-should-know')
+        ->and($plan[0]['losers'][0]['to'])->toBe('/car-wash-oil-water-separator-a-complete-owners-guide')
+        ->and($plan[0]['losers'][0]['impressions'])->toBe(300)
+        ->and(collect($plan[0]['members'])->pluck('slug')->all())->not->toContain('sump-pump-oil-2');
+});
+
+it('--pair reports a pair it cannot honour (unknown slug, unpublished keeper, from = to, a chain) and never guesses', function () {
+    $site = Site::factory()->create(['domain_url' => 'https://spg.example']);
+    rPost($site, 'A', 'post-a', 700);
+    rPost($site, 'B', 'post-b', 701);
+    rPost($site, 'C', 'post-c', 702);
+    Content::factory()->create([
+        'site_id' => $site->id, 'kind' => ContentKind::Post, 'page_type' => null,
+        'status' => ContentStatus::Drafted, 'title' => 'Draft', 'slug' => 'post-draft', 'body' => '<p>x</p>',
+    ]);
+
+    $plan = app(DuplicatePostResolver::class)->planPairs($site, [
+        ['post-missing', 'post-a'],   // from is not a live post
+        ['post-a', 'post-draft'],     // keeper is not live
+        ['post-b', 'post-b'],         // same slug
+        ['post-a', 'post-b'],         // chain: b is redirected by the next pair
+        ['post-b', 'post-c'],         // fine
+    ], 28);
+
+    expect($plan)->toHaveCount(5)
+        ->and($plan[0]['resolvable'])->toBeFalse()->and($plan[0]['reason'])->toContain('no live post at /post-missing')
+        ->and($plan[1]['resolvable'])->toBeFalse()->and($plan[1]['reason'])->toContain('keeper must be live')
+        ->and($plan[2]['resolvable'])->toBeFalse()->and($plan[2]['reason'])->toContain('same slug')
+        ->and($plan[3]['resolvable'])->toBeFalse()->and($plan[3]['reason'])->toContain('chain')
+        ->and($plan[4]['resolvable'])->toBeTrue()->and($plan[4]['losers'][0]['from'])->toBe('/post-b')->and($plan[4]['losers'][0]['to'])->toBe('/post-c');
+});
+
+it('command --pair requires --site, parses from:to / from>to / URLs, and --execute applies exactly the named pairs', function () {
+    rFakeWp();
+    $site = Site::factory()->create(['brand_name' => 'SPG', 'domain_url' => 'https://spg.example']);
+    $copy = rPost($site, 'How Often Should a Sump Pump Run', 'how-often-should-a-sump-pump-run-and-when-to-worry', 800);
+    $elder = rPost($site, 'How Often Should a Sump Pump Run', 'how-often-should-a-sump-pump-run-and-whats-normal', 801, '2026-02-01');
+    $untouched = rPost($site, 'Sump Pump Oil', 'sump-pump-oil', 802);
+    $untouchedTwin = rPost($site, 'Sump Pump Oil', 'sump-pump-oil-2', 803);
+    Http::fake([
+        'spg.example/how-often-should-a-sump-pump-run-and-when-to-worry/*' => Http::response('', 301, ['Location' => 'https://spg.example/how-often-should-a-sump-pump-run-and-whats-normal/']),
+        '*' => Http::response('', 200),
+    ]);
+
+    expect(ResolveDuplicatePostsCommand::parsePair('a-b:c-d'))->toBe(['a-b', 'c-d'])
+        ->and(ResolveDuplicatePostsCommand::parsePair(' /a-b/ > https://spg.example/c-d/ '))->toBe(['a-b', 'c-d'])
+        ->and(ResolveDuplicatePostsCommand::parsePair('https://spg.example/a-b/:https://spg.example/c-d'))->toBe(['a-b', 'c-d'])
+        ->and(ResolveDuplicatePostsCommand::parsePair('just-one-slug'))->toBeNull();
+
+    // No --site → refused before anything is read.
+    $code = Artisan::call('launchpad:resolve-duplicate-posts', ['--pair' => ['how-often-should-a-sump-pump-run-and-when-to-worry:how-often-should-a-sump-pump-run-and-whats-normal'], '--execute' => true]);
+    expect($code)->toBe(1)->and(Artisan::output())->toContain('pass --site')
+        ->and(Redirect::withoutGlobalScope(SiteScope::class)->count())->toBe(0);
+
+    $code = Artisan::call('launchpad:resolve-duplicate-posts', [
+        '--site' => $site->id, '--execute' => true,
+        '--pair' => ['how-often-should-a-sump-pump-run-and-when-to-worry > how-often-should-a-sump-pump-run-and-whats-normal'],
+    ]);
+    $out = Artisan::output();
+
+    expect($code)->toBe(0)
+        ->and($out)->toContain('Resolving ONLY the 1 named pair(s)')
+        ->and($out)->toContain('[--pair]')
+        ->and($out)->toContain('https://spg.example/how-often-should-a-sump-pump-run-and-when-to-worry/')   // purge reminder names the removed URL
+        ->and($out)->toContain('Remaining resolvable duplicate-post group(s) after re-read: 0')
+        ->and(Redirect::withoutGlobalScope(SiteScope::class)->where('site_id', $site->id)->where('from_url', '/how-often-should-a-sump-pump-run-and-when-to-worry')->first()?->to_url)->toBe('/how-often-should-a-sump-pump-run-and-whats-normal')
+        ->and(Content::withoutGlobalScope(SiteScope::class)->find($copy->id))->toBeNull()            // the named loser is gone
+        ->and(Content::withoutGlobalScope(SiteScope::class)->find($elder->id))->not->toBeNull()      // the named keeper stays
+        ->and(Content::withoutGlobalScope(SiteScope::class)->find($untouched->id))->not->toBeNull()  // the un-named -2 family …
+        ->and(Content::withoutGlobalScope(SiteScope::class)->find($untouchedTwin->id))->not->toBeNull()   // … is left exactly as it was
+        ->and(Redirect::withoutGlobalScope(SiteScope::class)->where('site_id', $site->id)->count())->toBe(1);
 });
