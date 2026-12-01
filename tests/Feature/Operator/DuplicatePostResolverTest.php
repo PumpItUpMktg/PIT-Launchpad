@@ -3,6 +3,7 @@
 use App\Console\Commands\ResolveDuplicatePostsCommand;
 use App\Enums\ContentKind;
 use App\Enums\ContentStatus;
+use App\Enums\RedirectSource;
 use App\Integrations\Wordpress\WordpressClient;
 use App\Integrations\Wordpress\WordpressClientFactory;
 use App\Models\Content;
@@ -325,4 +326,37 @@ it('command --pair requires --site, parses from:to / from>to / URLs, and --execu
         ->and(Content::withoutGlobalScope(SiteScope::class)->find($untouched->id))->not->toBeNull()  // the un-named -2 family …
         ->and(Content::withoutGlobalScope(SiteScope::class)->find($untouchedTwin->id))->not->toBeNull()   // … is left exactly as it was
         ->and(Redirect::withoutGlobalScope(SiteScope::class)->where('site_id', $site->id)->count())->toBe(1);
+});
+
+it('folding a post that is itself a redirect target repoints those redirects to the new keeper (no chain) and retires a would-be loop', function () {
+    rFakeWp();
+    $site = Site::factory()->create(['domain_url' => 'https://spg.example']);
+    $loser = rPost($site, 'Sump Pump Not Working and Basement Flooded', 'sump-pump-not-working-and-basement-flooded-what-to-do', 900);
+    $keeper = rPost($site, 'Sump Pump Flooded Basement', 'sump-pump-flooded-basement-causes-fixes-and-prevention', 901, '2026-03-01');
+    // Two earlier retirements already point at the loser (one with a trailing slash, one as a full URL) …
+    Redirect::withoutGlobalScope(SiteScope::class)->create(['site_id' => $site->id, 'from_url' => '/sump-pump-not-working-and-basement-flooded-fix-it-now', 'to_url' => '/sump-pump-not-working-and-basement-flooded-what-to-do/', 'code' => 301, 'status' => 'active', 'source' => RedirectSource::Duplicate->value]);
+    Redirect::withoutGlobalScope(SiteScope::class)->create(['site_id' => $site->id, 'from_url' => '/sump-pump-flooded-basement-what-to-do-and-how-to-prevent-it', 'to_url' => 'https://spg.example/sump-pump-not-working-and-basement-flooded-what-to-do', 'code' => 301, 'status' => 'active', 'source' => RedirectSource::Duplicate->value]);
+    // … one would loop once repointed (keeper → loser) …
+    Redirect::withoutGlobalScope(SiteScope::class)->create(['site_id' => $site->id, 'from_url' => '/sump-pump-flooded-basement-causes-fixes-and-prevention', 'to_url' => '/sump-pump-not-working-and-basement-flooded-what-to-do', 'code' => 301, 'status' => 'active', 'source' => RedirectSource::Duplicate->value]);
+    // … and one unrelated redirect must not move.
+    Redirect::withoutGlobalScope(SiteScope::class)->create(['site_id' => $site->id, 'from_url' => '/old-radon-post', 'to_url' => '/radon-fan-guide', 'code' => 301, 'status' => 'active', 'source' => RedirectSource::Duplicate->value]);
+    Http::fake([
+        'spg.example/sump-pump-not-working-and-basement-flooded-what-to-do/*' => Http::response('', 301, ['Location' => 'https://spg.example/sump-pump-flooded-basement-causes-fixes-and-prevention/']),
+        '*' => Http::response('', 200),
+    ]);
+
+    $out = app(DuplicatePostResolver::class)->applyPairs($site, [['sump-pump-not-working-and-basement-flooded-what-to-do', 'sump-pump-flooded-basement-causes-fixes-and-prevention']], 28);
+
+    $byFrom = Redirect::withoutGlobalScope(SiteScope::class)->where('site_id', $site->id)->get()->keyBy('from_url');
+    expect($out)->toHaveCount(1)
+        ->and($out[0]['removed'])->toBeTrue()
+        ->and($out[0]['repointed'])->toBe(2)
+        ->and($out[0]['note'])->toContain('2 chained redirect(s) repointed')->toContain('1 looping redirect(s) retired')
+        ->and($byFrom['/sump-pump-not-working-and-basement-flooded-fix-it-now']->to_url)->toBe('/sump-pump-flooded-basement-causes-fixes-and-prevention')
+        ->and($byFrom['/sump-pump-flooded-basement-what-to-do-and-how-to-prevent-it']->to_url)->toBe('/sump-pump-flooded-basement-causes-fixes-and-prevention')
+        ->and($byFrom['/sump-pump-flooded-basement-causes-fixes-and-prevention']->status)->toBe('inactive')
+        ->and($byFrom['/old-radon-post']->to_url)->toBe('/radon-fan-guide')
+        ->and($byFrom['/sump-pump-not-working-and-basement-flooded-what-to-do']->to_url)->toBe('/sump-pump-flooded-basement-causes-fixes-and-prevention')
+        ->and(Content::withoutGlobalScope(SiteScope::class)->find($loser->id))->toBeNull()
+        ->and(Content::withoutGlobalScope(SiteScope::class)->find($keeper->id))->not->toBeNull();
 });

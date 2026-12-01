@@ -35,7 +35,8 @@ use App\Publishing\Redirects\ServingCheck;
  * {@see LiveDuplicateResolver}): 1) write the Redirect row; 2) push it to WordPress; 3) VERIFY it is
  * serving (a live 3xx → the keeper); 4) only then remove the loser. Verification failure leaves the post
  * live and reports it. Report-only by planning; {@see ResolveDuplicatePostsCommand} writes nothing without
- * --execute.
+ * --execute. Retiring a loser that is ITSELF a redirect target repoints those redirects to the new keeper (no
+ * two-hop chains; a redirect from the keeper to the loser would loop and is retired instead).
  */
 final class DuplicatePostResolver
 {
@@ -147,7 +148,7 @@ final class DuplicatePostResolver
      * redirect. Mirrors {@see LiveDuplicateResolver::apply()} — same verify-before-remove order.
      *
      * @param  list<string>  $keep  content ids to pin as keepers (per group), threaded to {@see plan()}
-     * @return list<array{title:string, from:string, to:string, redirected:bool, verified:bool, removed:bool, note:string}>
+     * @return list<array{title:string, from:string, to:string, redirected:bool, verified:bool, removed:bool, repointed:int, note:string}>
      */
     public function apply(Site $site, int $days = 28, array $keep = [], bool $includeNear = false): array
     {
@@ -255,7 +256,7 @@ final class DuplicatePostResolver
      * as {@see apply()}; a pair that could not be planned is skipped, never guessed.
      *
      * @param  list<array{0: string, 1: string}>  $pairs
-     * @return list<array{title:string, from:string, to:string, redirected:bool, verified:bool, removed:bool, note:string}>
+     * @return list<array{title:string, from:string, to:string, redirected:bool, verified:bool, removed:bool, repointed:int, note:string}>
      */
     public function applyPairs(Site $site, array $pairs, int $days = 28): array
     {
@@ -264,7 +265,7 @@ final class DuplicatePostResolver
 
     /**
      * @param  list<array<string, mixed>>  $plan  rows from {@see plan()} or {@see planPairs()}
-     * @return list<array{title:string, from:string, to:string, redirected:bool, verified:bool, removed:bool, note:string}>
+     * @return list<array{title:string, from:string, to:string, redirected:bool, verified:bool, removed:bool, repointed:int, note:string}>
      */
     private function applyPlan(Site $site, array $plan): array
     {
@@ -275,13 +276,18 @@ final class DuplicatePostResolver
             }
 
             foreach ($group['losers'] as $loser) {
-                $result = ['title' => $group['title'], 'from' => $loser['from'], 'to' => $loser['to'], 'redirected' => false, 'verified' => false, 'removed' => false, 'note' => ''];
+                $result = ['title' => $group['title'], 'from' => $loser['from'], 'to' => $loser['to'], 'redirected' => false, 'verified' => false, 'removed' => false, 'repointed' => 0, 'note' => ''];
 
                 // 1. Write the redirect row (idempotent by from_url).
                 Redirect::withoutGlobalScope(SiteScope::class)->updateOrCreate(
                     ['site_id' => $site->id, 'from_url' => $loser['from']],
                     ['to_url' => $loser['to'], 'code' => 301, 'status' => 'active', 'source' => RedirectSource::Duplicate->value],
                 );
+                // 1b. Collapse chains: every redirect already aimed at the loser now aims at the keeper, so an
+                //     earlier retirement (A → loser) never becomes two hops (A → loser → keeper). A redirect FROM
+                //     the keeper TO the loser would now loop on itself — it is retired instead.
+                [$repointed, $looped] = $this->repointIncoming($site, $loser['from'], $loser['to']);
+                $result['repointed'] = $repointed;
 
                 // 2. Push to WordPress (throws on a failed push — leaves the post untouched).
                 try {
@@ -309,7 +315,9 @@ final class DuplicatePostResolver
                     $this->deleteFromWordpress->delete($content);
                     $content->delete();
                     $result['removed'] = true;
-                    $result['note'] = 'redirected + removed';
+                    $result['note'] = 'redirected + removed'
+                        .($repointed > 0 ? " · {$repointed} chained redirect(s) repointed to the keeper" : '')
+                        .($looped > 0 ? " · {$looped} looping redirect(s) retired" : '');
                 }
 
                 $out[] = $result;
@@ -317,6 +325,39 @@ final class DuplicatePostResolver
         }
 
         return $out;
+    }
+
+    /**
+     * Repoint every ACTIVE redirect of the site whose target is `$loserPath` (as a path, with or without a
+     * trailing slash, or as a full URL on the site's domain) to `$keeperPath`. A redirect whose FROM is the
+     * keeper itself would loop once repointed and is retired (`inactive`) instead. Returns [repointed, looped].
+     *
+     * @return array{0: int, 1: int}
+     */
+    private function repointIncoming(Site $site, string $loserPath, string $keeperPath): array
+    {
+        $repointed = 0;
+        $looped = 0;
+        $rows = Redirect::withoutGlobalScope(SiteScope::class)
+            ->where('site_id', $site->id)
+            ->where('status', 'active')
+            ->where('from_url', '!=', $loserPath)
+            ->get();
+        foreach ($rows as $row) {
+            if ($this->normalizePath((string) parse_url((string) $row->to_url, PHP_URL_PATH)) !== $loserPath) {
+                continue;
+            }
+            if ($this->normalizePath((string) parse_url((string) $row->from_url, PHP_URL_PATH)) === $keeperPath) {
+                $row->forceFill(['status' => 'inactive'])->save();
+                $looped++;
+
+                continue;
+            }
+            $row->forceFill(['to_url' => $keeperPath])->save();
+            $repointed++;
+        }
+
+        return [$repointed, $looped];
     }
 
     /** The shared origin-verified serving check ({@see ServingCheck}) — identical for every resolver. */
