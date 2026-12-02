@@ -55,7 +55,7 @@ class TownRankSweepCommand extends Command
             if ($plan['deferred'] !== []) {
                 $this->line('    deferred: '.implode(', ', array_map($label, $plan['deferred'])));
             }
-            if ($plan['posting'] === [] && $plan['due'] !== []) {
+            if ($plan['posting'] === []) {   // the due set is non-empty here (checked above)
                 $this->line("    <error>nothing fits: one pair is {$plan['towns']} request(s), the ceiling is {$plan['ceiling']} — raise LAUNCHPAD_TOWN_RANK_REQUEST_CEILING</error>");
             }
             if ($plan['posting'] === [] || $plan['towns'] === 0 || $dryRun) {
