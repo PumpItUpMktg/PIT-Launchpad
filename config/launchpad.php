@@ -473,8 +473,9 @@ return [
         'poll_interval_seconds' => (int) env('LAUNCHPAD_TOWN_RANK_POLL_INTERVAL', 5),
         'poll_max_attempts' => (int) env('LAUNCHPAD_TOWN_RANK_POLL_ATTEMPTS', 24),   // ~2 min, then --collect
         // The weekly sweep: a (keyword × mode) is due when its newest scan is older than `cadence_days` (or
-        // there is none); a site whose due set exceeds `request_ceiling` is skipped and reported, never
-        // silently trimmed. Posted scans are collected by the IngestTownRankScans sweep, `ingest_batch`
+        // there is none). `request_ceiling` is the per-site budget of ONE sweep: due pairs are posted in order
+        // (grid keywords first, then never-scanned, then longest-unscanned) until the next would cross it;
+        // the rest roll to the next sweep — never a whole-site skip. One pair = one request per covered town. Posted scans are collected by the IngestTownRankScans sweep, `ingest_batch`
         // task_get calls per run; a scan still pending after `pending_expiry_hours` finalizes as `partial`.
         'cadence_days' => (int) env('LAUNCHPAD_TOWN_RANK_CADENCE_DAYS', 7),
         // A whole-site scan is ~700 towns per mode (1,444 points per keyword); the collector must clear that

@@ -38,8 +38,13 @@ class RunTownRankSweep implements ShouldQueue
         }
 
         $result = $sweep->run($site);
-        if ($result['over_ceiling']) {
-            Log::warning('Town-rank sweep skipped: due set exceeds the request ceiling.', ['site_id' => $site->id, 'requests' => $result['requests']]);
+        if ($result['deferred'] > 0) {
+            Log::info('Town-rank sweep filled the request ceiling; the rest of the due set rolls to the next sweep.', [
+                'site_id' => $site->id, 'posted' => $result['posted'], 'requests' => $result['requests'], 'deferred' => $result['deferred'],
+            ]);
+        }
+        if ($result['posted'] === 0 && $result['deferred'] > 0) {
+            Log::warning('Town-rank sweep posted nothing: one pair alone exceeds the request ceiling.', ['site_id' => $site->id, 'deferred' => $result['deferred']]);
         }
     }
 }

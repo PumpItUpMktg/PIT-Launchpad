@@ -40,14 +40,25 @@ class TownRankSweepCommand extends Command
             if ($plan['due'] === []) {
                 continue;
             }
-            $pairs = implode(', ', array_map(fn (array $p): string => $p['keyword']->query.' · '.$p['mode'], $plan['due']));
+            $label = fn (array $p): string => $p['keyword']->query.' · '.$p['mode'];
             $this->line(sprintf(
                 '%s — %d town(s) × %d due pair(s) = %s request(s) (~$%s)%s',
                 $site->brand_name ?: (string) $site->id, $plan['towns'], count($plan['due']), number_format($plan['requests']), number_format($plan['cost'], 2),
-                $plan['over_ceiling'] ? " — <error>over the ceiling ({$plan['ceiling']}), skipped</error>" : '',
+                $plan['deferred'] !== []
+                    ? sprintf(' — <comment>posting %d pair(s) = %s request(s) (~$%s) under the ceiling (%s); %d roll to the next sweep</comment>',
+                        count($plan['posting']), number_format($plan['posting_requests']), number_format($plan['posting_cost'], 2), number_format($plan['ceiling']), count($plan['deferred']))
+                    : '',
             ));
-            $this->line("    {$pairs}");
-            if ($plan['over_ceiling'] || $plan['towns'] === 0 || $dryRun) {
+            if ($plan['posting'] !== []) {
+                $this->line('    posting: '.implode(', ', array_map($label, $plan['posting'])));
+            }
+            if ($plan['deferred'] !== []) {
+                $this->line('    deferred: '.implode(', ', array_map($label, $plan['deferred'])));
+            }
+            if ($plan['posting'] === [] && $plan['due'] !== []) {
+                $this->line("    <error>nothing fits: one pair is {$plan['towns']} request(s), the ceiling is {$plan['ceiling']} — raise LAUNCHPAD_TOWN_RANK_REQUEST_CEILING</error>");
+            }
+            if ($plan['posting'] === [] || $plan['towns'] === 0 || $dryRun) {
                 continue;
             }
             RunTownRankSweep::dispatch((string) $site->id);
