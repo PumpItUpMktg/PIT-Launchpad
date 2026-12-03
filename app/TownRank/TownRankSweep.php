@@ -52,11 +52,33 @@ final class TownRankSweep
             }
         }
 
+        // The order the ceiling is filled in: grid keywords (the site's core local set) ahead of the rest,
+        // then never-scanned pairs, then the longest-unscanned — so a backlog rotates instead of starving.
+        usort($due, fn (array $a, array $b): int => [
+            (bool) $a['keyword']->is_grid_keyword ? 0 : 1, $a['last_scanned_at'] ?? '', $a['keyword']->query, $a['mode'],
+        ] <=> [
+            (bool) $b['keyword']->is_grid_keyword ? 0 : 1, $b['last_scanned_at'] ?? '', $b['keyword']->query, $b['mode'],
+        ]);
+
         return $due;
     }
 
     /**
      * @return array{towns: int, due: list<array{keyword: Keyword, mode: string, last_scanned_at: string|null}>, requests: int, cost: float, ceiling: int, over_ceiling: bool}
+     */
+    /**
+     * The sweep's plan: everything due, and the slice that fits under the request ceiling THIS run. The
+     * ceiling is a weekly budget, not a gate: pairs are posted in {@see due()} order until the next one would
+     * cross it, and the rest (`deferred`) wait for the next sweep, by which time the posted ones are fresh
+     * and no longer due. A single pair wider than the ceiling (towns > ceiling) can never post and is named.
+     *
+     * @return array{
+     *   towns: int, due: list<array{keyword: Keyword, mode: string, last_scanned_at: ?string}>,
+     *   requests: int, cost: float, ceiling: int, over_ceiling: bool,
+     *   posting: list<array{keyword: Keyword, mode: string, last_scanned_at: ?string}>,
+     *   deferred: list<array{keyword: Keyword, mode: string, last_scanned_at: ?string}>,
+     *   posting_requests: int, posting_cost: float
+     * }
      */
     public function plan(Site $site): array
     {
@@ -65,6 +87,19 @@ final class TownRankSweep
         $requests = $towns * count($due);
         $ceiling = max(0, (int) config('launchpad.town_rank.request_ceiling', 2000));
 
+        $posting = [];
+        $deferred = [];
+        $budget = $ceiling > 0 ? $ceiling : PHP_INT_MAX;
+        foreach ($due as $pair) {
+            if ($towns > 0 && $towns <= $budget) {
+                $posting[] = $pair;
+                $budget -= $towns;
+            } else {
+                $deferred[] = $pair;
+            }
+        }
+        $postingRequests = $towns * count($posting);
+
         return [
             'towns' => $towns,
             'due' => $due,
@@ -72,28 +107,28 @@ final class TownRankSweep
             'cost' => $requests * TownRankScanner::costPerRequest(),
             'ceiling' => $ceiling,
             'over_ceiling' => $ceiling > 0 && $requests > $ceiling,
+            'posting' => $posting,
+            'deferred' => $deferred,
+            'posting_requests' => $postingRequests,
+            'posting_cost' => $postingRequests * TownRankScanner::costPerRequest(),
         ];
     }
 
-    /**
-     * Post every due pair (nothing when over the ceiling or nothing is due). Collection is the ingest sweep's.
-     *
-     * @return array{posted: int, requests: int, over_ceiling: bool}
-     */
+    /** @return array{posted: int, requests: int, deferred: int, over_ceiling: bool} */
     public function run(Site $site): array
     {
         $plan = $this->plan($site);
-        if ($plan['over_ceiling'] || $plan['due'] === [] || $plan['towns'] === 0) {
-            return ['posted' => 0, 'requests' => $plan['requests'], 'over_ceiling' => $plan['over_ceiling']];
+        if ($plan['posting'] === [] || $plan['towns'] === 0) {
+            return ['posted' => 0, 'requests' => $plan['requests'], 'deferred' => count($plan['deferred']), 'over_ceiling' => $plan['over_ceiling']];
         }
 
         $posted = 0;
-        foreach ($plan['due'] as $pair) {
+        foreach ($plan['posting'] as $pair) {
             if ($this->scanner->post($site, $pair['keyword'], $pair['mode']) !== null) {
                 $posted++;
             }
         }
 
-        return ['posted' => $posted, 'requests' => $plan['requests'], 'over_ceiling' => false];
+        return ['posted' => $posted, 'requests' => $plan['posting_requests'], 'deferred' => count($plan['deferred']), 'over_ceiling' => $plan['over_ceiling']];
     }
 }

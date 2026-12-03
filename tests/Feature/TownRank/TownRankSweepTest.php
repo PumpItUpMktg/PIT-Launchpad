@@ -55,26 +55,44 @@ it('a pair is due when never scanned or past the cadence; fresh and pending scan
 
     $due = app(TownRankSweep::class)->due($site);
 
+    // Fill order: grid keywords first, then never-scanned, then the longest-unscanned.
     expect(array_map(fn (array $p): string => $p['keyword']->query.'·'.$p['mode'], $due))
-        ->toBe(['battery backup·local', 'battery backup·town_query', 'sump pump repair·town_query', 'sump pump service·town_query']);
+        ->toBe(['sump pump service·town_query', 'battery backup·local', 'battery backup·town_query', 'sump pump repair·town_query']);
 });
 
-it('plans requests = towns × due pairs, posts when under the ceiling, and skips whole when over it', function () {
+it('plans requests = towns × due pairs and fills the ceiling in order — what does not fit rolls to the next sweep, never a whole-site skip', function () {
     sweepFakeQueue(2);
-    [$site] = sweepSite(2);   // grid keyword never scanned → 2 pairs due → 4 requests
+    [$site] = sweepSite(2);   // grid keyword never scanned → 2 pairs due → 4 requests, 2 per pair
 
+    // Ceiling 3: one pair (2 requests) fits, the second (another 2) would cross it and waits.
     config()->set('launchpad.town_rank.request_ceiling', 3);
     $plan = app(TownRankSweep::class)->plan($site);
-    expect($plan['requests'])->toBe(4)->and($plan['over_ceiling'])->toBeTrue();
-    expect(app(TownRankSweep::class)->run($site))->toMatchArray(['posted' => 0, 'over_ceiling' => true]);
+    expect($plan['requests'])->toBe(4)->and($plan['over_ceiling'])->toBeTrue()
+        ->and($plan['posting'])->toHaveCount(1)->and($plan['deferred'])->toHaveCount(1)
+        ->and($plan['posting_requests'])->toBe(2)
+        ->and($plan['posting'][0]['mode'])->toBe('local');
+    expect(app(TownRankSweep::class)->run($site))->toMatchArray(['posted' => 1, 'requests' => 2, 'deferred' => 1]);
+    expect(TownRankScan::query()->withoutGlobalScopes()->where('site_id', $site->id)->where('status', 'pending')->count())->toBe(1);
+
+    // The next sweep: the posted pair is pending (not due), the deferred one now fits.
+    expect(app(TownRankSweep::class)->run($site))->toMatchArray(['posted' => 1, 'requests' => 2, 'deferred' => 0]);
+    expect(TownRankScan::query()->withoutGlobalScopes()->where('site_id', $site->id)->where('status', 'pending')->count())->toBe(2);
+    expect(app(TownRankSweep::class)->due($site))->toBe([]);
+});
+
+it('a single pair wider than the ceiling can never post: nothing is sent and the job says so', function () {
+    Http::fake();
+    [$site] = sweepSite(2);
+    config()->set('launchpad.town_rank.request_ceiling', 1);   // one pair is 2 requests
+
+    $plan = app(TownRankSweep::class)->plan($site);
+    expect($plan['posting'])->toBe([])->and($plan['deferred'])->toHaveCount(2);
+    expect(app(TownRankSweep::class)->run($site))->toMatchArray(['posted' => 0, 'deferred' => 2, 'over_ceiling' => true]);
     Http::assertNothingSent();
 
-    config()->set('launchpad.town_rank.request_ceiling', 100);
-    expect(app(TownRankSweep::class)->run($site))->toMatchArray(['posted' => 2, 'over_ceiling' => false]);
-    expect(TownRankScan::query()->withoutGlobalScopes()->where('site_id', $site->id)->where('status', 'pending')->count())->toBe(2);
-
-    // Nothing is due right after posting (both pairs are pending).
-    expect(app(TownRankSweep::class)->due($site))->toBe([]);
+    $this->artisan('launchpad:town-rank-sweep', ['--site' => $site->id, '--dry-run' => true])
+        ->expectsOutputToContain('nothing fits: one pair is 2 request(s), the ceiling is 1')
+        ->assertExitCode(0);
 });
 
 it('the sweep command plans per eligible site and dispatches one job per site unless --dry-run', function () {
@@ -85,9 +103,18 @@ it('the sweep command plans per eligible site and dispatches one job per site un
 
     $this->artisan('launchpad:town-rank-sweep', ['--dry-run' => true])
         ->expectsOutputToContain('SPG — 2 town(s) × 2 due pair(s) = 4 request(s)')
+        ->expectsOutputToContain('posting: sump pump service · local, sump pump service · town_query')
         ->expectsOutputToContain('Dry run')
         ->assertExitCode(0);
     Queue::assertNothingPushed();
+
+    // Over the ceiling: the plan names what posts now and what rolls, and the site is still dispatched.
+    config()->set('launchpad.town_rank.request_ceiling', 3);
+    $this->artisan('launchpad:town-rank-sweep', ['--dry-run' => true])
+        ->expectsOutputToContain('posting 1 pair(s) = 2 request(s) (~$0.00) under the ceiling (3); 1 roll to the next sweep')
+        ->expectsOutputToContain('deferred: sump pump service · town_query')
+        ->assertExitCode(0);
+    config()->set('launchpad.town_rank.request_ceiling', 100);
 
     $this->artisan('launchpad:town-rank-sweep')
         ->expectsOutputToContain('Dispatched 1 site sweep(s)')
