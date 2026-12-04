@@ -213,7 +213,7 @@ final class PostNoindexer
     {
         $chunk = max(1, $chunk);
         $intervalSeconds = max(0, $intervalSeconds);
-        foreach (array_values($ids) as $index => $id) {
+        foreach ($ids as $index => $id) {
             PublishContent::dispatch($id)->delay(Carbon::now()->addSeconds(intdiv($index, $chunk) * $intervalSeconds));
         }
 
