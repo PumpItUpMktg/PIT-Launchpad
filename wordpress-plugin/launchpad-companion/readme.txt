@@ -1,7 +1,7 @@
 === Launchpad Companion ===
 Requires at least: 6.6
 Requires PHP: 8.0
-Stable tag: 0.9.59
+Stable tag: 0.9.60
 License: GPLv2 or later
 
 The receiver on each client site for the Launchpad control plane. It implements
@@ -12,6 +12,11 @@ and 301 redirects. No page builder, no SEO plugin, no ACF, no media-library
 import — images are served from R2/CDN URLs in the payload.
 
 == Changelog ==
+
+= 0.9.60 =
+* Hidden-from-search posts: a push whose `seo.robots` carries `noindex` stores `_lp_noindex = 1`; the content
+  sitemap skips those posts (they stay published and reachable; the robots meta already honoured the
+  directive). The undo push clears it. No contract change.
 
 = 0.9.59 =
 * Lead-form cards: a page may carry its lead form in the hero (home, office hub, town pages) as a light

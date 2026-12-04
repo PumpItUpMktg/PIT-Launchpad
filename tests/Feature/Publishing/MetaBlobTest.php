@@ -375,3 +375,18 @@ test('the length guard shortens the PAGE portion at a separator and never drops 
     expect(app(MetaBlobAssembler::class)->assemble($noSep->fresh(), new Collection)['seo']['title'])
         ->toBe('Basement Waterproofing Solutions for a Dry Protected Home | Sump Pump Gurus');
 });
+
+test('a post hidden from search pushes noindex, follow and an indexable one index, follow — read from the column on every assemble', function () {
+    PublishHarness::fakeAdapters();
+    $site = PublishHarness::site();
+    $content = PublishHarness::approvedPage($site);
+    $outcome = app(RenderCoordinator::class)->render($content);
+
+    expect(app(MetaBlobAssembler::class)->assemble($content, $outcome->jobs)['seo']['robots'])->toBe('index, follow');
+
+    $content->forceFill(['noindex' => true, 'noindexed_at' => now(), 'noindex_reason' => 'off-topic'])->save();
+    expect(app(MetaBlobAssembler::class)->assemble($content->fresh(), $outcome->jobs)['seo']['robots'])->toBe('noindex, follow');
+
+    $content->forceFill(['noindex' => false])->save();
+    expect(app(MetaBlobAssembler::class)->assemble($content->fresh(), $outcome->jobs)['seo']['robots'])->toBe('index, follow');
+});

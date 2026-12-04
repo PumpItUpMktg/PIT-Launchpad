@@ -225,7 +225,8 @@ class PublishContentService
 
         // Instant "please crawl" ping to Bing/Yandex/etc (IndexNow). Its own queued job, config-gated,
         // swallow-all — never affects this publish. Google doesn't participate (sitemap covers it).
-        if ((bool) config('services.indexnow.enabled', true) && (bool) config('services.indexnow.ping_on_publish', true)) {
+        // Never for a page hidden from search (noindex): there is nothing to ask the engines to crawl.
+        if (! $content->noindex && (bool) config('services.indexnow.enabled', true) && (bool) config('services.indexnow.ping_on_publish', true)) {
             PingIndexNow::dispatch($content->id);
         }
 

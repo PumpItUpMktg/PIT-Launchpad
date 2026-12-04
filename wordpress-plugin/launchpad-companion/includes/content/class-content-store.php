@@ -361,6 +361,7 @@ final class ContentStore
         update_post_meta($post_id, Meta::SLOTS, $slots);
         $this->mirror_slots($post_id, $slots);
         update_post_meta($post_id, Meta::SEO, $seo);
+        update_post_meta($post_id, Meta::NOINDEX, str_contains(strtolower((string) ($seo['robots'] ?? '')), 'noindex') ? '1' : '0');
         update_post_meta($post_id, Meta::IMAGES, $images);
         update_post_meta($post_id, Meta::KIND, $kind);
         update_post_meta($post_id, Meta::PAGE_TYPE, (string) ($payload['page_type'] ?? ''));

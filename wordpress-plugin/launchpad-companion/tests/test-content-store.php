@@ -65,6 +65,21 @@ class Test_Content_Store extends WP_UnitTestCase
         $this->assertSame('01JSILOPLUMBING0000000000', get_post_meta($result['wp_post_id'], Meta::SILO_ID, true));
     }
 
+    public function test_the_noindex_marker_follows_the_pushed_robots_directive(): void
+    {
+        $id = (new ContentStore())->upsert($this->payload())['wp_post_id'];
+        $this->assertSame('0', get_post_meta($id, Meta::NOINDEX, true), 'An index,follow push stores an explicit 0.');
+
+        $payload = $this->payload();
+        $payload['seo']['robots'] = 'noindex, follow';
+        (new ContentStore())->upsert($payload);
+        $this->assertSame('1', get_post_meta($id, Meta::NOINDEX, true));
+        $this->assertSame('publish', get_post_status($id), 'Hiding from search never unpublishes.');
+
+        (new ContentStore())->upsert($this->payload());   // the undo push
+        $this->assertSame('0', get_post_meta($id, Meta::NOINDEX, true));
+    }
+
     public function test_slot_seo_and_image_meta_are_stored(): void
     {
         $result = (new ContentStore())->upsert($this->payload());

@@ -811,7 +811,10 @@ class MetaBlobAssembler
             'title' => $this->seoTitle($content),
             'meta_description' => $metaSeo['meta_description'] ?? null,
             'canonical' => $this->canonical($content),
-            'robots' => 'index, follow',
+            // A post hidden from search (Content.noindex) keeps its links crawlable: noindex, follow. The plugin's
+            // Head honours the directive and its sitemap drops the post; every push re-reads the column, so a
+            // repush / regenerate can't reset it.
+            'robots' => $content->noindex ? 'noindex, follow' : 'index, follow',
             'og' => $ogImage !== null ? ['image' => $ogImage] : [],
             'schema_type' => $schemaType,
             'schema_payload' => $schemaPayload,

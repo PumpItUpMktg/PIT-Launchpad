@@ -89,6 +89,12 @@ class StuckPages
 
         $stuck = array_values(array_filter($list['rows'], fn (array $row): bool => $row['state'] !== 'indexed' && ($row['days_waiting'] ?? 0) >= $stuckDays));
         $pages = Content::query()->withoutGlobalScope(SiteScope::class)->whereKey(array_column($stuck, 'content_id'))->get();
+        // A page the operator HID from search (Content.noindex) is not stuck — Google declining it is the point.
+        $hidden = $pages->filter(fn (Content $c): bool => $c->noindex)->map(fn (Content $c): string => (string) $c->id)->flip()->all();
+        if ($hidden !== []) {
+            $stuck = array_values(array_filter($stuck, fn (array $row): bool => ! isset($hidden[$row['content_id']])));
+            $pages = $pages->reject(fn (Content $c): bool => $c->noindex)->values();
+        }
         $everSeen = $this->impressions->ever($site, $pages);
         $kinds = $pages->mapWithKeys(fn (Content $c): array => [(string) $c->id => $c->kind])->all();
         $requested = $pages->mapWithKeys(fn (Content $c): array => [(string) $c->id => RequestQueue::requestedAt($c)])->all();
