@@ -8,8 +8,22 @@ use App\Models\ActivityEvent;
 use App\Models\Content;
 use App\Models\Site;
 use App\Operator\Coverage\PostNoindexer;
+use Illuminate\Bus\UniqueLock;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Queue;
+
+/**
+ * PublishContent is ShouldBeUnique: the faked queue never runs a push, so its unique lock would swallow the
+ * next dispatch for the same content (an undo right after an apply). Release them as a worker would have.
+ *
+ * @param  list<string>  $contentIds
+ */
+function releasePublishLocks(array $contentIds): void
+{
+    foreach ($contentIds as $id) {
+        (new UniqueLock(Cache::store()))->release(new PublishContent($id));
+    }
+}
 
 function livePost(Site $site, string $slug, array $over = []): Content
 {
@@ -87,9 +101,8 @@ it('hides, lists and undoes — columns stamped, posts still published, one thro
     $plan = app(PostNoindexer::class)->plan($site, ['nj-flood-watch-protect-your-basement']);
     expect($plan[0]['status'])->toBe('already');
 
-    // Undo one by slug, then the rest with no slugs. (PublishContent is ShouldBeUnique: the faked queue never
-    // runs the apply pushes, so release their unique locks or the undo pushes are swallowed as duplicates.)
-    Cache::flush();
+    // Undo one by slug, then the rest with no slugs.
+    releasePublishLocks([$a->id, $b->id]);
     $undo = app(PostNoindexer::class)->undo($site, ['nj-flood-watch-protect-your-basement']);
     expect($undo['restored'])->toBe(1)
         ->and($b->fresh()->noindex)->toBeFalse()->and($b->fresh()->noindexed_at)->toBeNull()->and($b->fresh()->noindex_reason)->toBeNull()
@@ -133,7 +146,7 @@ it('runs from the command: plan fails on BLOCKED, execute applies from --slug an
         ->expectsOutputToContain('off-topic')
         ->assertSuccessful();
 
-    Cache::flush();   // release the unique-job locks the faked apply pushes still hold
+    releasePublishLocks(Content::withoutGlobalScopes()->where('site_id', $site->id)->pluck('id')->map(fn ($id): string => (string) $id)->all());
     $this->artisan('launchpad:noindex-posts', ['--site' => $site->id, '--undo' => true, '--execute' => true])
         ->expectsOutputToContain('Restored 2 post(s)')
         ->assertSuccessful();
