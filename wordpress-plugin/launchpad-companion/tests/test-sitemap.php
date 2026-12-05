@@ -57,6 +57,29 @@ class Test_Sitemap extends WP_UnitTestCase
         return $id;
     }
 
+    public function test_content_sitemap_skips_a_post_hidden_from_search_and_keeps_the_rest(): void
+    {
+        $listed = (int) self::factory()->post->create(['post_status' => 'publish', 'post_title' => 'Listed']);
+        update_post_meta($listed, Meta::CONTENT_ID, '01LISTED0000000000000000001');
+        $legacy = (int) self::factory()->post->create(['post_status' => 'publish', 'post_title' => 'Legacy']);
+        update_post_meta($legacy, Meta::CONTENT_ID, '01LEGACY0000000000000000001');   // pushed before the key existed: no NOINDEX row
+        $indexable = (int) self::factory()->post->create(['post_status' => 'publish', 'post_title' => 'Indexable']);
+        update_post_meta($indexable, Meta::CONTENT_ID, '01INDEXABLE00000000000000001');
+        update_post_meta($indexable, Meta::NOINDEX, '0');
+        $hidden = (int) self::factory()->post->create(['post_status' => 'publish', 'post_title' => 'Hidden']);
+        update_post_meta($hidden, Meta::CONTENT_ID, '01HIDDEN0000000000000000001');
+        update_post_meta($hidden, Meta::NOINDEX, '1');
+        $unmanaged = (int) self::factory()->post->create(['post_status' => 'publish', 'post_title' => 'Unmanaged']);
+
+        $xml = $this->render('render_content');
+        $this->assertStringContainsString(get_permalink($listed), $xml);
+        $this->assertStringContainsString(get_permalink($legacy), $xml);
+        $this->assertStringContainsString(get_permalink($indexable), $xml);
+        $this->assertStringNotContainsString(get_permalink($hidden), $xml, 'A noindex post must not be listed.');
+        $this->assertStringNotContainsString(get_permalink($unmanaged), $xml);
+        $this->assertSame('publish', get_post_status($hidden), 'Hidden is still live.');
+    }
+
     public function test_jobs_sitemap_lists_a_quality_published_job(): void
     {
         $id = $this->make_job();

@@ -122,14 +122,24 @@ final class Sitemap
      */
     private function managed_posts(): array
     {
+        // Managed (carries a content id) and not hidden from search: a post the control plane pushed with
+        // `noindex` (Meta::NOINDEX = '1') stays live but is never listed — a noindex URL in the sitemap is a
+        // contradiction Google flags. Posts pushed before the key existed have no row and are listed.
         return array_map('intval', get_posts([
             'post_type' => ['page', 'post'],
             'post_status' => 'publish',
             'numberposts' => -1,
             'fields' => 'ids',
-            'meta_key' => Meta::CONTENT_ID,
-            'meta_compare' => 'EXISTS',
             'suppress_filters' => false,
+            'meta_query' => [
+                'relation' => 'AND',
+                ['key' => Meta::CONTENT_ID, 'compare' => 'EXISTS'],
+                [
+                    'relation' => 'OR',
+                    ['key' => Meta::NOINDEX, 'compare' => 'NOT EXISTS'],
+                    ['key' => Meta::NOINDEX, 'value' => '1', 'compare' => '!='],
+                ],
+            ],
         ]));
     }
 

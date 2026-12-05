@@ -820,3 +820,14 @@ a job share queues when the job publishes (`JobPublisher` → `ShareJobSocially`
   ("SPG | Spring City → Phoenixville"); hover for Google's title + address.
 - **Not yet:** share markers on the client position trend, Instagram image sizing, the GBP Q&A API, a
   forecast feed.
+
+## Hiding posts from search (noindex, never a take-down)
+
+`Content.noindex` (+ `noindexed_at`, `noindex_reason`) hides a LIVE post from search engines without deleting,
+unpublishing or redirecting it. `MetaBlobAssembler` reads the column on every assemble (`seo.robots` =
+`noindex, follow`), so a repush or regenerate never drops it; the companion plugin's `Seo\Head` emits the robots
+meta, the content store writes `_lp_noindex`, and the sitemap skips `_lp_noindex = 1` (plugin ≥ 0.9.60). The
+IndexNow ping and the Stuck-pages UNBLOCK lane skip hidden posts. `launchpad:noindex-posts --site= --slug=* |
+--file=` is PLAN-first (one line per slug; any BLOCKED line — not a live post of the site, named twice, locked /
+locally edited, never pushed — and nothing applies), `--execute` flags + re-pushes in throttled waves, `--undo`
+restores (no slugs = the whole hidden list), `--list` prints the hidden list. Reversible per post.

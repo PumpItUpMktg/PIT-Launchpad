@@ -35,6 +35,9 @@ use Illuminate\Support\Carbon;
  * @property DraftTrigger|null $draft_trigger
  * @property bool $locked
  * @property bool $locally_edited
+ * @property bool $noindex hidden from search engines (robots noindex + out of the sitemap); the page stays live. Set by launchpad:noindex-posts, read by MetaBlobAssembler on every push
+ * @property Carbon|null $noindexed_at
+ * @property string|null $noindex_reason
  * @property string|null $parent_location_id the physical Location serving this TOWN page (Live board grouping; distinct from location_id)
  * @property string|null $geo_id census GEOID (place-7 / cousub-10) a TOWN page belongs to — the shared key with coverage_areas.geo_id / JobCity.place_geoid; null until anchored (launchpad:anchor-town-pages)
  * @property string|null $parent_content_id the parent hub landing Content this page nests under (URL nesting; distinct from parent_location_id)
@@ -441,6 +444,8 @@ class Content extends Model
             'refresh_count' => 'integer',
             'locked' => 'boolean',
             'locally_edited' => 'boolean',
+            'noindex' => 'boolean',
+            'noindexed_at' => 'datetime',
             'nav_featured' => 'boolean',
             'nav_order' => 'integer',
             'nav_label_confirmed' => 'boolean',

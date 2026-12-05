@@ -30,6 +30,13 @@ final class Meta
     public const SLOT_PREFIX = 'lp_slot_';
 
     public const SEO = '_lp_seo';
+
+    /**
+     * '1' when the control plane pushed `seo.robots` containing noindex (a post hidden from search engines,
+     * still live). Written on every upsert so the sitemap can exclude by meta_query instead of unserialising
+     * every post's SEO map; Seo\Head reads the robots directive itself.
+     */
+    public const NOINDEX = '_lp_noindex';
     public const IMAGES = '_lp_images';
     public const KIND = '_lp_kind';
 
